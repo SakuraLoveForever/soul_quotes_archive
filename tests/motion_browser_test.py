@@ -1,4 +1,4 @@
-"""Real Chrome checks. Run: python tests/motion_browser_test.py [--baseline-index PATH]."""
+"""Real Chrome checks; DOM actions and controlled animation time avoid sleep-based sampling."""
 import argparse
 import functools
 import http.server
@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from playwright.sync_api import sync_playwright
+from reader_features import ReaderFeatureChecks
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OPTIONS = None
@@ -24,13 +25,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     status = 200
 
     def do_GET(self):
-        if self.path.split('?')[0] in ('/', '/index.html') and OPTIONS.baseline_index:
-            data = pathlib.Path(OPTIONS.baseline_index).read_bytes()
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
-            self.end_headers()
-            self.wfile.write(data)
-        elif self.path.split('?')[0].endswith('.md') and self.markdown is not None:
+        if self.path.split('?')[0].endswith('.md') and self.markdown is not None:
             time.sleep(self.delay)
             self.send_response(self.status)
             self.send_header('Content-Type', 'text/plain; charset=utf-8')
@@ -43,7 +38,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-class MotionBrowserTest(unittest.TestCase):
+class MotionBrowserTest(ReaderFeatureChecks, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = http.server.ThreadingHTTPServer(
@@ -89,7 +84,41 @@ class MotionBrowserTest(unittest.TestCase):
     def load(self):
         self.page.goto(self.url, wait_until='domcontentloaded')
         self.page.wait_for_selector('.category')
-        self.page.wait_for_timeout(750)
+        self.settle()
+
+    def use_real_markdown(self):
+        Handler.markdown = None
+
+    def use_markdown(self, markdown):
+        Handler.markdown = markdown
+
+    def settle(self):
+        self.page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")
+
+    def click(self, selector):
+        self.page.locator(selector).evaluate('(element) => element.click()')
+
+    def batch(self, *selectors):
+        self.page.evaluate('(selectors) => selectors.forEach(s => document.querySelector(s).click())', list(selectors))
+
+    def panel_time(self, index, milliseconds):
+        self.page.locator(f'#category-{index}').evaluate('''(element, time) => {
+          const animation = element.getAnimations().find(a => a.effect.target === element);
+          if (!animation) throw Error('expected a live panel animation');
+          animation.pause(); animation.currentTime = time;
+        }''', milliseconds)
+
+    def finish(self):
+        self.page.evaluate("document.getAnimations().forEach(a => { if (a.playState === 'running' || a.playState === 'paused') a.finish(); })")
+        self.settle()
+
+    def aligned(self, selector, position=84):
+        self.page.wait_for_function('''([selector, position]) =>
+          Math.abs(document.querySelector(selector).getBoundingClientRect().top - position) <= 4
+        ''', arg=[selector, position])
+
+    def at_bottom(self):
+        self.page.wait_for_function('Math.abs(document.documentElement.scrollHeight - innerHeight - scrollY) <= 2')
 
     def height(self, index=1):
         return self.page.locator(f'#category-{index}').evaluate('(el) => el.getBoundingClientRect().height')
@@ -97,111 +126,105 @@ class MotionBrowserTest(unittest.TestCase):
     def test_accordion_intermediate_geometry_and_reversal(self):
         self.load()
         self.assertEqual(self.height(), 0)
-        self.page.evaluate("toggleCategory('category-1')")
-        self.page.wait_for_timeout(450)
+        self.click('#title-category-1')
+        self.finish()
         target = self.height()
-        self.page.evaluate("toggleCategory('category-1')")
-        self.page.wait_for_timeout(450)
-        self.page.evaluate("toggleCategory('category-1')")
-        self.page.wait_for_timeout(80)
+        self.click('#title-category-1')
+        self.finish()
+        self.click('#title-category-1')
+        self.panel_time(1, 80)
         middle = self.height()
         self.assertTrue(0 < middle < target - 1, f'opening should interpolate: {middle=} {target=}')
-        self.page.evaluate("toggleCategory('category-1')")
+        self.click('#title-category-1')
         reverse_start = self.height()
-        self.page.wait_for_timeout(70)
+        self.panel_time(1, 70)
         self.assertTrue(0 < self.height() < reverse_start, 'closing should interpolate from current height')
-        self.page.wait_for_timeout(400)
+        self.finish()
         self.assertEqual(self.height(), 0)
-        self.page.evaluate("toggleCategory('category-1'); toggleCategory('category-1'); toggleCategory('category-1')")
-        self.page.wait_for_timeout(450)
+        self.batch('#title-category-1', '#title-category-1', '#title-category-1')
+        self.finish()
         self.assertEqual(self.page.locator('#title-category-1').get_attribute('aria-expanded'), 'true')
         self.assertGreater(self.height(), target - 2)
-        self.page.evaluate('expandAll(); collapseAll(); expandAll(); collapseAll()')
-        self.page.wait_for_timeout(450)
+        self.batch('#expand-all', '#collapse-all', '#expand-all', '#collapse-all')
+        self.finish()
         self.assertEqual(self.page.locator('.category-header[aria-expanded="true"]').count(), 0)
         self.assertTrue(self.page.locator('.quotes').evaluate_all('(els) => els.every(el => el.getBoundingClientRect().height === 0)'))
         self.page.locator('#title-category-1').focus()
         self.page.keyboard.press('Enter')
-        self.page.wait_for_timeout(380)
+        self.finish()
         self.page.locator('#category-1 a').first.focus()
-        self.page.evaluate('collapseAll()')
+        self.click('#collapse-all')
         self.assertTrue(self.page.locator('#title-category-1').evaluate('(el) => el === document.activeElement'))
-        self.page.wait_for_timeout(380)
+        self.finish()
         self.page.locator('#title-category-1').focus()
         self.page.keyboard.press('Space')
-        self.page.wait_for_timeout(380)
+        self.finish()
         self.page.keyboard.press('Space')
-        self.page.wait_for_timeout(380)
+        self.finish()
         self.page.locator('#category-1 a').first.evaluate('(el) => el.focus()')
         self.assertFalse(self.page.locator('#category-1').evaluate('(el) => el.contains(document.activeElement)'), 'closed links must be inert')
 
     def test_navigation_after_batch_animation_and_progress(self):
         self.load()
-        self.page.evaluate("expandAll(); jumpToCategory('category-2')")
-        self.page.wait_for_timeout(1100)
+        self.batch('#expand-all', '#toc-category-2')
+        self.aligned('#section-category-2')
         top = self.page.locator('#section-category-2').bounding_box()['y']
         self.assertAlmostEqual(top, 84, delta=4, msg='target aligns after preceding panels finish')
         self.assertEqual(self.page.locator('#toc-category-2').get_attribute('aria-current'), 'true')
         self.assertEqual(self.page.locator('#reading-progress').count(), 1)
-        self.page.locator('#jump-bottom').click()
-        self.page.wait_for_timeout(1100)
+        self.click('#jump-bottom')
+        self.at_bottom()
         self.assertGreater(self.page.locator('#reading-progress').evaluate('(el) => el.getBoundingClientRect().width'), 1400)
 
     def test_page_jumps_use_settled_layout_and_latest_navigation(self):
         Handler.markdown = None
         self.load()
-        for folding, initial in [('expandAll()', 'collapseAll()'), ('collapseAll()', 'expandAll()')]:
+        for folding, initial in [('#expand-all', '#collapse-all'), ('#collapse-all', '#expand-all')]:
             with self.subTest(folding=folding):
-                self.page.evaluate(initial)
-                self.page.wait_for_timeout(450)
+                self.click(initial)
+                self.finish()
                 self.page.evaluate("window.scrollTo({top:0,behavior:'instant'})")
-                self.page.evaluate(folding)
-                self.page.wait_for_timeout(80)
-                self.page.locator('#jump-bottom').click()
-                self.page.wait_for_timeout(1700)
+                self.batch(folding, '#jump-bottom')
+                self.at_bottom()
                 gap = self.page.evaluate('document.documentElement.scrollHeight - innerHeight - scrollY')
                 self.assertAlmostEqual(gap, 0, delta=2, msg='bottom uses final folded document height')
         for destination in ['#jump-top', '#toc-category-2']:
             with self.subTest(latest=destination):
-                self.page.evaluate('collapseAll()')
-                self.page.wait_for_timeout(450)
-                self.page.evaluate("window.scrollTo({top:0,behavior:'instant'}); expandAll()")
-                self.page.wait_for_timeout(80)
-                self.page.locator('#jump-bottom').click()
-                self.page.wait_for_timeout(30)
-                self.page.locator(destination).click()
-                self.page.wait_for_timeout(1700)
+                self.click('#collapse-all')
+                self.finish()
+                self.page.evaluate("window.scrollTo({top:0,behavior:'instant'})")
+                self.batch('#expand-all', '#jump-bottom', destination)
                 if destination == '#jump-top':
+                    self.settle()
                     self.assertAlmostEqual(self.page.evaluate('scrollY'), 0, delta=2)
                 else:
+                    self.aligned('#section-category-2')
                     self.assertAlmostEqual(self.page.locator('#section-category-2').bounding_box()['y'], 84, delta=4)
                     self.assertEqual(self.page.locator('#toc-category-2').get_attribute('aria-current'), 'true')
 
     def test_reduced_motion_at_load_and_runtime(self):
         self.page.emulate_media(reduced_motion='reduce')
         self.load()
-        self.page.evaluate("toggleCategory('category-1')")
+        self.click('#title-category-1')
         self.assertGreater(self.height(), 100)
-        self.page.evaluate("toggleCategory('category-1'); jumpToCategory('category-2')")
-        self.page.locator('#jump-top').click()
-        self.page.locator('#jump-bottom').click()
+        self.batch('#title-category-1', '#toc-category-2', '#jump-top', '#jump-bottom')
         self.assertTrue(self.page.evaluate("scrollCalls.every(call => !call || call.behavior !== 'smooth')"), 'JS honors reduced-motion scrolling')
         self.page.emulate_media(reduced_motion='no-preference')
-        self.page.evaluate("toggleCategory('category-1')")
-        self.page.wait_for_timeout(60)
+        self.click('#title-category-1')
+        self.panel_time(1, 60)
         self.page.emulate_media(reduced_motion='reduce')
-        self.page.wait_for_timeout(50)
+        self.page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running' && a.playState !== 'paused')")
         self.assertGreater(self.height(), 100)
         self.assertEqual(self.page.evaluate("document.getAnimations().filter(a => a.playState === 'running').length"), 0)
-        self.page.evaluate('collapseAll()')
+        self.click('#collapse-all')
         self.assertEqual(self.height(), 0)
         self.page.emulate_media(reduced_motion='no-preference')
-        self.page.evaluate('expandAll()')
-        self.page.wait_for_timeout(450)
+        self.click('#expand-all')
+        self.finish()
         self.page.evaluate("window.scrollTo({top:0,behavior:'instant'}); document.getElementById('jump-bottom').click()")
-        self.page.wait_for_timeout(70)
+        self.page.wait_for_function('scrollY > 0')
         self.page.emulate_media(reduced_motion='reduce')
-        self.page.wait_for_timeout(50)
+        self.settle()
         stopped = self.page.evaluate('window.scrollY')
         self.page.wait_for_timeout(180)
         self.assertAlmostEqual(self.page.evaluate('window.scrollY'), stopped, delta=2, msg='runtime preference stops ongoing native smooth scrolling')
@@ -211,35 +234,38 @@ class MotionBrowserTest(unittest.TestCase):
         self.load()
         menu = self.page.locator('#menu-btn')
         menu.click()
-        self.page.wait_for_timeout(100)
+        self.page.locator('#sidebar').evaluate("el => { const a=el.getAnimations().find(a => a.transitionProperty === 'transform'); a.pause(); a.currentTime=100; }")
         x = self.page.locator('#sidebar').bounding_box()['x']
         self.assertTrue(-272 < x < 0, f'drawer interpolates: {x=}')
-        self.page.wait_for_timeout(280)
+        self.finish()
         self.assertTrue(self.page.locator('#sidebar').evaluate('(el) => el.contains(document.activeElement)'))
         self.assertTrue(self.page.locator('main').evaluate('(el) => el.inert'))
         self.page.keyboard.press('Shift+Tab')
         self.assertTrue(self.page.locator('#sidebar').evaluate('(el) => el.contains(document.activeElement)'))
         self.page.keyboard.press('Tab')
-        self.assertTrue(self.page.locator('#sidebar button').first.evaluate('(el) => el === document.activeElement'))
+        self.assertTrue(self.page.locator('#drawer-close').evaluate('(el) => el === document.activeElement'))
         self.page.keyboard.press('Escape')
-        closing_opacity = float(self.page.locator('#overlay').evaluate('(el) => getComputedStyle(el).opacity'))
-        self.page.wait_for_timeout(80)
-        self.assertTrue(0 < float(self.page.locator('#overlay').evaluate('(el) => getComputedStyle(el).opacity')) < closing_opacity)
+        closing_opacity = self.page.locator('#overlay').evaluate('''el => {
+          const a=el.getAnimations().find(a=>a.transitionProperty==='opacity');
+          a.pause(); a.currentTime=80; return +getComputedStyle(el).opacity;
+        }''')
+        later = self.page.locator('#overlay').evaluate("el => { el.getAnimations().find(a=>a.transitionProperty==='opacity').currentTime=240; return +getComputedStyle(el).opacity; }")
+        self.assertTrue(0 < later < closing_opacity < 1)
         self.assertTrue(menu.evaluate('(el) => el === document.activeElement'))
-        self.page.wait_for_timeout(380)
+        self.finish()
         self.assertFalse(self.page.locator('body').evaluate("el => el.classList.contains('no-scroll')"))
         menu.click()
-        self.page.wait_for_timeout(380)
+        self.finish()
         self.page.locator('#overlay').click(position={'x': 360, 'y': 400})
-        self.page.wait_for_timeout(380)
+        self.finish()
         self.assertEqual(menu.get_attribute('aria-expanded'), 'false')
         menu.click()
         self.page.set_viewport_size({'width': 1440, 'height': 1000})
-        self.page.wait_for_timeout(380)
+        self.finish()
         self.assertFalse(self.page.locator('main').evaluate('(el) => el.inert'))
         self.assertFalse(self.page.locator('body').evaluate("el => el.classList.contains('no-scroll')"))
         self.page.set_viewport_size({'width': 390, 'height': 844})
-        self.page.wait_for_timeout(380)
+        self.finish()
         self.page.locator('#sidebar a').first.evaluate('(el) => el.focus()')
         self.assertFalse(self.page.locator('#sidebar').evaluate('(el) => el.contains(document.activeElement)'), 'hidden drawer must be inert')
 
@@ -248,7 +274,7 @@ class MotionBrowserTest(unittest.TestCase):
         for width, height in [(390, 844), (820, 1000), (1440, 1000), (1920, 1080)]:
             with self.subTest(width=width):
                 self.page.set_viewport_size({'width': width, 'height': height})
-                self.page.wait_for_timeout(750)
+                self.settle()
                 self.assertLessEqual(self.page.evaluate('document.documentElement.scrollWidth'), width)
                 self.assertTrue(self.page.locator('.hero h1').is_visible())
                 if OPTIONS.artifacts:
@@ -259,6 +285,8 @@ class MotionBrowserTest(unittest.TestCase):
         Handler.delay = 0.7
         self.page.goto(self.url, wait_until='domcontentloaded')
         self.assertTrue(self.page.locator('.state.loading').is_visible())
+        self.assertTrue(self.page.locator('#search-trigger').is_disabled())
+        self.assertTrue(self.page.locator('#random-quote').is_disabled())
         self.page.wait_for_selector('.category')
         self.assertEqual(self.page.locator('.category').count(), 4)
         for body, status, message in [('', 200, '文件内容为空'), ('malformed', 200, '文件内容为空'), ('missing', 404, '404')]:
@@ -267,6 +295,11 @@ class MotionBrowserTest(unittest.TestCase):
             self.page.wait_for_selector('.state.error')
             self.assertIn(message, self.page.locator('.state.error').inner_text())
             self.assertIn('打开网页.cmd', self.page.locator('.state.error').inner_text())
+            self.assertTrue(self.page.locator('#search-trigger').is_disabled())
+            Handler.markdown, Handler.status = FIXTURE, 200
+            self.page.locator('#retry').click()
+            self.page.wait_for_selector('.category')
+            self.assertEqual(self.page.locator('.category-header[aria-expanded="true"]').count(), 0)
 
     def test_real_markdown_content_preserved(self):
         Handler.markdown = None
@@ -285,41 +318,41 @@ class MotionBrowserTest(unittest.TestCase):
 
         assert_default_closed()
         self.page.locator('.category-header').first.click()
-        self.page.wait_for_timeout(450)
+        self.finish()
         self.assertEqual(self.page.locator('.category-header').first.get_attribute('aria-expanded'), 'true')
         self.page.reload(wait_until='domcontentloaded')
         self.page.wait_for_selector('.category')
-        self.page.wait_for_timeout(750)
+        self.settle()
         assert_default_closed()
-        self.page.locator('#toc-category-2').click()
-        self.page.wait_for_timeout(1100)
+        self.click('#toc-category-2')
+        self.aligned('#section-category-2')
         self.assertEqual(self.page.locator('.category-header[aria-expanded="true"]').count(), 1)
         self.assertEqual(self.page.locator('#title-category-2').get_attribute('aria-expanded'), 'true')
         self.assertEqual(self.page.locator('.toc-item').count(), self.page.locator('.category').count())
         self.assertEqual(self.page.locator('.topbar-actions a[target="_blank"][rel="noopener"]').count(), 3)
         # The user's real first category has 141 quotes: do not only exercise tiny fixtures.
-        self.page.evaluate("collapseAll(); window.scrollTo({top:0,behavior:'instant'})")
-        self.page.wait_for_timeout(450)
-        self.page.evaluate("toggleCategory('category-0')")
-        self.page.wait_for_timeout(450)
+        self.click('#collapse-all')
+        self.finish()
+        self.page.evaluate("window.scrollTo({top:0,behavior:'instant'})")
+        self.click('#title-category-0')
+        self.finish()
         full = self.height(0)
-        self.page.evaluate("toggleCategory('category-0')")
-        self.page.wait_for_timeout(80)
+        self.click('#title-category-0')
+        self.panel_time(0, 80)
         self.assertTrue(0 < self.height(0) < full)
-        self.page.evaluate("toggleCategory('category-0')")
-        self.page.wait_for_timeout(450)
+        self.click('#title-category-0')
+        self.finish()
         self.assertAlmostEqual(self.height(0), full, delta=1)
-        self.page.evaluate('expandAll()')
-        self.page.wait_for_timeout(450)
+        self.click('#expand-all')
+        self.finish()
         self.assertEqual(self.page.locator('.category-header[aria-expanded="true"]').count(), self.page.locator('.category').count())
-        self.page.evaluate('collapseAll()')
-        self.page.wait_for_timeout(450)
+        self.click('#collapse-all')
+        self.finish()
         self.assertTrue(self.page.locator('.quotes').evaluate_all('(els) => els.every(el => el.getBoundingClientRect().height === 0)'))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--baseline-index')
     parser.add_argument('--artifacts')
     OPTIONS, remaining = parser.parse_known_args()
     if OPTIONS.artifacts:

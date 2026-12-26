@@ -1,50 +1,47 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const vm = require('node:vm');
-const source = fs.readFileSync('index.html', 'utf8');
-const loader = source.match(/      async function loadContent\(\) \{[\s\S]*?(?=\n      function bind\()/)[0];
 
 async function check() {
-  const content = { innerHTML: '' };
+  const { parseContent, loadContent } = await import('../src/content.js');
   let latest = '# Test\n1. First';
   const calls = [];
-  const rendered = [];
-  const expanded = [];
-  const context = vm.createContext({
-    CONFIG: { textFile: '心灵鸡汤.md', embedId: 'quote-md' },
-    window: { location: { protocol: 'https:' } },
-    document: { getElementById: id => id === 'content' ? content : { textContent: 'STALE SNAPSHOT' } },
-    fetch: async (url, options) => {
-      calls.push({ url, options });
-      return { ok: true, text: async () => latest };
-    },
-    parseContent: text => { rendered.push(text); return '<p>' + text + '</p>'; },
-    renderToc() {}, setExpanded(...args) { expanded.push(args); }, revealCategories() {}, onScroll() {},
-    categories: [{ id: 'category-0' }],
-    escapeHtml: text => String(text).replaceAll('<', '&lt;')
-  });
-  vm.runInContext(loader, context);
-  await context.loadContent();
-  assert.equal(rendered[0], latest, 'must load MD instead of embedded snapshot');
-  assert.equal(content.innerHTML, '<p>' + latest + '</p>', 'successful load remains visible');
-  assert.deepEqual(expanded, [], 'initial load must not automatically expand a category');
-  latest = '# Test\n1. Updated';
-  await context.loadContent();
-  assert.equal(rendered[1], latest, 'next load must read updated Markdown');
-  assert.equal(content.innerHTML, '<p>' + latest + '</p>', 'updated content remains visible');
-  assert.deepEqual(expanded, [], 'subsequent loads must also start collapsed');
+  const fetcher = async (url, options) => {
+    calls.push({ url, options });
+    return { ok: true, text: async () => latest };
+  };
+  const first = await loadContent({ fetcher, protocol: 'https:' });
+  assert.equal(first[0].quotes[0].body, 'First');
+  latest = '# Test\n42. Updated';
+  const updated = await loadContent({ fetcher, protocol: 'https:' });
+  assert.equal(updated[0].quotes[0].body, 'Updated');
+  assert.equal(updated[0].quotes[0].num, '42', 'preserve source numbers');
+  assert.equal(first[0].quotes[0].body, 'First', 'no shared parser state');
   assert.equal(calls.length, 2);
-  assert.equal(decodeURI(calls[0].url), '心灵鸡汤.md');
+  assert.equal(decodeURI(calls[0].url), '心灵鸡汤.md', 'relative URL supports Pages subdirectories');
   assert.equal(calls[0].options.cache, 'no-store');
-  context.fetch = async () => ({ ok: false, status: 404 });
-  await context.loadContent();
-  assert.match(content.innerHTML, /404/);
-  assert.equal(rendered.length, 2, 'failed requests must not silently show stale content');
-  context.window.location.protocol = 'file:';
-  context.fetch = async () => { throw Error('must not fetch local files'); };
-  await context.loadContent();
-  assert.match(content.innerHTML, /打开网页\.cmd/);
-  assert.equal(rendered.length, 2);
-  console.log('PASS: all categories default collapsed, fresh Markdown on each load, cache bypass, HTTP failure, and local-file guidance');
+  assert.equal(calls[1].options.cache, 'no-store');
+  await assert.rejects(loadContent({ protocol: 'https:', fetcher: async () => ({ ok: false, status: 404 }) }), /404/);
+  await assert.rejects(loadContent({ protocol: 'https:', fetcher: async () => { throw Error('offline'); } }), /offline/);
+  await assert.rejects(loadContent({ protocol: 'file:', fetcher: async () => { throw Error('must not fetch local files'); } }), /打开网页\.cmd/);
+  for (const text of ['', 'malformed', '# Empty\n1.  \n# Also empty']) {
+    await assert.rejects(loadContent({ protocol: 'https:', fetcher: async () => ({ ok: true, text: async () => text }) }), /文件内容为空/);
+  }
+  const fixture = parseContent('ignored\n# Empty\n\n## <Book>\r\n7. **First**\r\n   > [!note]\r\n   > preserved\r\n\r\n---\r\n99. Second\r\n# Other\r\n2. End');
+  assert.deepEqual(fixture.map(category => [category.id, category.name, category.quotes.length]), [
+    ['category-0', '<Book>', 2], ['category-1', 'Other', 1]
+  ]);
+  assert.match(fixture[0].quotes[0].body, /\*\*First\*\*\n> \[!note\]\n> preserved/);
+  assert.equal(fixture[0].quotes[1].num, '99');
+  const source = fs.readFileSync('心灵鸡汤.md', 'utf8');
+  const real = parseContent(source);
+  const headings = [...source.matchAll(/^#{1,2}\s+(.*)$/gm)].map(match => match[1].trim());
+  assert.deepEqual(real.map(category => category.name), headings);
+  const numberedLines = [...source.matchAll(/^[ \t]*\d+\.[^\S\n]*([\s\S]*?)(?=^[ \t]*(?:\d+\.|#{1,2}\s)|(?![\s\S]))/gm)]
+    .filter(match => match[1].trim()).length;
+  assert.equal(real.reduce((sum, category) => sum + category.quotes.length, 0), numberedLines);
+  const large = parseContent('# Large\n' + Array.from({ length: 150 }, (_, index) => `${index + 1}. Quote ${index}`).join('\n'));
+  assert.equal(large[0].quotes.length, 150, 'large categories must not be truncated');
+  assert.equal(Object.hasOwn(real[0], 'open'), false, 'content model does not persist UI expansion state');
+  console.log(`PASS: fresh Markdown, cache bypass, errors/file guidance, pure parser, source names/numbers/callouts; ${real.length} categories / ${numberedLines} quotes`);
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });
