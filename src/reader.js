@@ -143,7 +143,9 @@ export function createReader() {
   function navigate(categoryId, quoteId) {
     destinationId = categoryId;
     setExpanded([categoryId], true);
-    if (narrowScreen.matches) closeSidebar();
+    // The reader is inert while the mobile directory is open.
+    if (narrowScreen.matches) closeSidebar(false);
+    if (!quoteId) document.getElementById(`title-${categoryId}`).focus({ preventScroll: true });
     afterFolds(() => {
       const target = document.getElementById(quoteId || `section-${categoryId}`);
       document.querySelector('.quote-item.is-target')?.classList.remove('is-target');
